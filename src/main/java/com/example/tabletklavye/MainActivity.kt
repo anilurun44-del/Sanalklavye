@@ -14,13 +14,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.view.Gravity
@@ -35,14 +34,13 @@ import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.hypot
 
 /** Telefon/tableti Bluetooth klavye + fare olarak tanıtır. Rapor 1: klavye, Rapor 2: fare (16 bit X/Y) */
 @SuppressLint("MissingPermission")
 class Hid(private val ctx: Context, private val log: (String) -> Unit) {
 
     // ===== AYARLAR =====
-    private val MOUSE_GAP = 12L   // fare paketleri arası en az ms (düşük = hızlı ama kuyruk riski, yüksek = biraz kesik)
+    private val MOUSE_GAP = 16L   // fare paketleri arası en az ms
     // ===================
 
     private val adapter: BluetoothAdapter =
@@ -106,7 +104,7 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
             val h = proxy as BluetoothHidDevice
             hid = h
             val sdp = BluetoothHidDeviceAppSdpSettings(
-                "Tablet Klavye", "Klavye + Touchpad", "TabletKlavye",
+                "Tablet Klavye", "Klavye + Fare", "TabletKlavye",
                 BluetoothHidDevice.SUBCLASS1_COMBO, descriptor
             )
             h.registerApp(sdp, null, null, Executors.newSingleThreadExecutor(), cb)
@@ -216,97 +214,12 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
         synchronized(lock) { btns = if (down) btns or mask else btns and mask.inv() }
         scheduleMouse(true)
     }
-    fun click(mask: Int) {
-        mouseButton(mask, true)
-        handler.postDelayed({ mouseButton(mask, false) }, 30)
-    }
-}
-
-class TouchPad(c: Context, private val hid: Hid) : View(c) {
-    var sens = 2.0f
-    var tapClick = true      // dokununca tık (oyun modunda kapalı)
-    var accel = true         // imleç hızlanması (oyun modunda kapalı)
-    private val SCROLL_GAIN = 0.08f   // kaydırma yönü ters gelirse eksi yap: -0.08f
-    private val ACCEL_K = 1.0f        // hızlanma şiddeti (yüksek = hızlı harekette daha çok hızlanır)
-    private val dens = resources.displayMetrics.density
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var lx = 0f
-    private var ly = 0f
-    private var lastT = 0L
-    private var downT = 0L
-    private var moved = 0f
-    private var maxPtr = 0
-    private var lastTapUp = 0L
-    private var drag = false
-
-    override fun onDraw(cv: Canvas) {
-        p.style = Paint.Style.FILL
-        p.color = 0xFF1B222B.toInt()
-        cv.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), 24f, 24f, p)
-        p.color = 0xFF3A4654.toInt()
-        p.textSize = 16f * dens
-        p.textAlign = Paint.Align.CENTER
-        cv.drawText("Touchpad", width / 2f, height / 2f, p)
-    }
-
-    private fun cx(e: MotionEvent): Float { var s = 0f; for (i in 0 until e.pointerCount) s += e.getX(i); return s / e.pointerCount }
-    private fun cy(e: MotionEvent): Float { var s = 0f; for (i in 0 until e.pointerCount) s += e.getY(i); return s / e.pointerCount }
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        val now = SystemClock.uptimeMillis()
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                requestUnbufferedDispatch(e)
-                downT = now; moved = 0f; maxPtr = 1; lx = e.x; ly = e.y; lastT = e.eventTime
-                if (tapClick && now - lastTapUp < 200) { drag = true; hid.mouseButton(1, true) }
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                maxPtr = maxOf(maxPtr, e.pointerCount)
-                lx = cx(e); ly = cy(e); lastT = e.eventTime
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val nx = cx(e)
-                val ny = cy(e)
-                val dx = (nx - lx) / dens
-                val dy = (ny - ly) / dens
-                val dt = (e.eventTime - lastT).coerceAtLeast(1L).toFloat()
-                lx = nx; ly = ny; lastT = e.eventTime
-                val sp = hypot(dx, dy)
-                moved += sp
-                if (e.pointerCount == 2) {
-                    hid.scroll(dy * SCROLL_GAIN)
-                } else if (e.pointerCount == 1) {
-                    val speed = sp / dt   // dp / ms
-                    val g = if (accel) sens * (1f + (speed * ACCEL_K).coerceAtMost(1.5f)) else sens * 1.6f
-                    hid.move(dx * g, dy * g)
-                }
-            }
-            MotionEvent.ACTION_POINTER_UP -> {
-                var sx = 0f
-                var sy = 0f
-                var n = 0
-                for (i in 0 until e.pointerCount) if (i != e.actionIndex) { sx += e.getX(i); sy += e.getY(i); n++ }
-                if (n > 0) { lx = sx / n; ly = sy / n }
-                lastT = e.eventTime
-            }
-            MotionEvent.ACTION_UP -> {
-                if (drag) {
-                    hid.mouseButton(1, false); drag = false; lastTapUp = 0L
-                } else if (tapClick && now - downT < 220 && moved < 8f) {
-                    if (maxPtr >= 2) hid.click(2) else { hid.click(1); lastTapUp = now }
-                }
-            }
-            MotionEvent.ACTION_CANCEL -> if (drag) { hid.mouseButton(1, false); drag = false }
-        }
-        return true
-    }
 }
 
 class K(val label: String, val code: Int, val w: Float = 1f, val mod: Boolean = false, val tr: String? = null)
 
 class MainActivity : Activity() {
     private lateinit var hid: Hid
-    private lateinit var pad: TouchPad
     private lateinit var status: TextView
     private lateinit var kb: LinearLayout
     private lateinit var prefs: SharedPreferences
@@ -318,8 +231,16 @@ class MainActivity : Activity() {
     private val ACTIVE = 0xFF3DDC84.toInt()
     private var trLabels = false
     private var game = false
+    private var sens = 2.0f
     private val MP = ViewGroup.LayoutParams.MATCH_PARENT
     private val WC = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val ui = Handler(Looper.getMainLooper())
+
+    // ===== OK TUŞU AYARLARI =====
+    private val MOVE_SPEED = 150f    // Hız 1.0 iken imleç hızı (saniyede birim). Yavaşsa artır.
+    private val SCROLL_SPEED = 6f    // kaydırma hızı (saniyede tık). Yön ters gelirse eksi yap.
+    private val TICK_MS = 16L        // basılı tutunca yenileme aralığı
+    // ============================
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
 
@@ -373,8 +294,6 @@ class MainActivity : Activity() {
     }
 
     private fun applyGame() {
-        pad.tapClick = !game
-        pad.accel = !game
         if (game) {
             for (x in latched) { hid.mod(x.code, false); paint(x, false) }
             latched.clear()
@@ -404,6 +323,55 @@ class MainActivity : Activity() {
         return b
     }
 
+    /** Basılı tutulunca TICK_MS aralıkla onTick(dtSaniye, ivme) çağıran tuş. İvme 1x'ten 5x'e yükselir. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun holdButton(label: String, size: Float = 22f, onTick: (Float, Float) -> Unit): Button {
+        val b = Button(this)
+        b.text = label; b.textSize = size; b.isAllCaps = false
+        b.setPadding(0, 0, 0, 0)
+        b.minWidth = 0; b.minHeight = 0; b.minimumWidth = 0; b.minimumHeight = 0
+        b.setTextColor(Color.WHITE); b.setBackgroundColor(NORMAL)
+        var on = false
+        var t0 = 0L
+        var tl = 0L
+        val tick = object : Runnable {
+            override fun run() {
+                if (!on) return
+                val now = SystemClock.uptimeMillis()
+                val dt = (now - tl).coerceIn(1L, 50L) / 1000f
+                tl = now
+                val ramp = 1f + ((now - t0) / 300f).coerceAtMost(4f)
+                onTick(dt, ramp)
+                ui.postDelayed(this, TICK_MS)
+            }
+        }
+        b.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    b.setBackgroundColor(ACTIVE)
+                    on = true
+                    t0 = SystemClock.uptimeMillis()
+                    tl = t0 - 16L
+                    ui.post(tick)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    on = false
+                    ui.removeCallbacks(tick)
+                    b.setBackgroundColor(NORMAL)
+                }
+            }
+            true
+        }
+        return b
+    }
+
+    private fun dirButton(label: String, dx: Float, dy: Float): Button =
+        holdButton(label) { dt, ramp ->
+            val step = MOVE_SPEED * sens * ramp * dt
+            hid.move(dx * step, dy * step)
+        }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -411,10 +379,10 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         trLabels = prefs.getBoolean("tr", false)
         game = prefs.getBoolean("game", false)
+        sens = prefs.getFloat("sens", 2.0f)
 
         status = TextView(this).apply { setTextColor(0xFFAAAAAA.toInt()); textSize = 12f; gravity = Gravity.CENTER }
         hid = Hid(this) { s -> runOnUiThread { status.text = s } }
-        pad = TouchPad(this, hid).apply { sens = prefs.getFloat("sens", 2.0f) }
 
         // Klavye
         kb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -429,9 +397,35 @@ class MainActivity : Activity() {
         }
         relabel()
 
-        // Sağ taraf: touchpad + büyük Sol / küçük Orta / büyük Sağ tık
+        // Sağ taraf: 8 yön tuşu + kaydır + Sol / Orta / Sağ tık
         val padCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        padCol.addView(pad, LinearLayout.LayoutParams(MP, 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun gridRow(vararg cells: View?) {
+            val r = LinearLayout(this)
+            for (c in cells) {
+                val lp = LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                r.addView(c ?: View(this), lp)
+            }
+            grid.addView(r, LinearLayout.LayoutParams(MP, 0, 1f))
+        }
+        val d = 0.7071f
+        gridRow(dirButton("↖", -d, -d), dirButton("↑", 0f, -1f), dirButton("↗", d, -d))
+        gridRow(dirButton("←", -1f, 0f), null, dirButton("→", 1f, 0f))
+        gridRow(dirButton("↙", -d, d), dirButton("↓", 0f, 1f), dirButton("↘", d, d))
+        padCol.addView(grid, LinearLayout.LayoutParams(MP, 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), 0) })
+
+        val scrollRow = LinearLayout(this)
+        scrollRow.addView(
+            holdButton("Kaydır ↑", 14f) { dt, ramp -> hid.scroll(SCROLL_SPEED * ramp * dt) },
+            LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+        )
+        scrollRow.addView(
+            holdButton("Kaydır ↓", 14f) { dt, ramp -> hid.scroll(-SCROLL_SPEED * ramp * dt) },
+            LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+        )
+        padCol.addView(scrollRow, LinearLayout.LayoutParams(MP, dp(52)))
+
         val btnRow = LinearLayout(this)
         fun mb(t: String, mask: Int, w: Float) {
             val bt = Button(this)
@@ -446,7 +440,7 @@ class MainActivity : Activity() {
             btnRow.addView(bt, LinearLayout.LayoutParams(0, MP, w).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
         }
         mb("SOL", 1, 2f); mb("Orta", 4, 0.8f); mb("SAĞ", 2, 2f)
-        padCol.addView(btnRow, LinearLayout.LayoutParams(MP, dp(96)))
+        padCol.addView(btnRow, LinearLayout.LayoutParams(MP, dp(80)))
 
         // Üst çubuk
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
@@ -459,9 +453,9 @@ class MainActivity : Activity() {
             return bt
         }
         fun setSens(v: Float) {
-            pad.sens = v.coerceIn(0.5f, 6f)
-            prefs.edit().putFloat("sens", pad.sens).apply()
-            Toast.makeText(this, "Hız: ${"%.2f".format(pad.sens)}", Toast.LENGTH_SHORT).show()
+            sens = v.coerceIn(0.5f, 6f)
+            prefs.edit().putFloat("sens", sens).apply()
+            Toast.makeText(this, "Hız: ${"%.2f".format(sens)}", Toast.LENGTH_SHORT).show()
         }
         tb("Bağlan") { pick() }
         gameBtn = tb("Oyun: Kapalı") {
@@ -474,8 +468,8 @@ class MainActivity : Activity() {
             kb.visibility = if (hide) View.GONE else View.VISIBLE
             bt.text = if (hide) "Klavye" else "Tam pad"
         }
-        tb("Hız −") { setSens(pad.sens - 0.25f) }
-        tb("Hız +") { setSens(pad.sens + 0.25f) }
+        tb("Hız −") { setSens(sens - 0.25f) }
+        tb("Hız +") { setSens(sens + 0.25f) }
         tb("TR") {
             trLabels = !trLabels
             prefs.edit().putBoolean("tr", trLabels).apply()
@@ -525,11 +519,16 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        ui.removeCallbacksAndMessages(null)
         hid.releaseAll()
         for (x in latched) paint(x, false)
         latched.clear()
         super.onPause()
     }
 
-    override fun onDestroy() { hid.stop(); super.onDestroy() }
+    override fun onDestroy() {
+        ui.removeCallbacksAndMessages(null)
+        hid.stop()
+        super.onDestroy()
+    }
 }
