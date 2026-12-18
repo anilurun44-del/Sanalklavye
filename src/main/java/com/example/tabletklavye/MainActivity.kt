@@ -33,15 +33,17 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/** Telefon/tableti Bluetooth klavye + fare olarak tanıtır. Rapor 1: klavye, Rapor 2: fare (16 bit X/Y) */
 @SuppressLint("MissingPermission")
 class Hid(private val ctx: Context, private val log: (String) -> Unit) {
 
-    private val MOUSE_GAP = 3L
+    // ===== AYARLAR =====
+    private val MOUSE_GAP = 12L   // fare paketleri arası en az ms (düşük = hızlı ama kuyruk riski, yüksek = biraz kesik)
+    // ===================
 
     private val adapter: BluetoothAdapter =
         (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
@@ -51,7 +53,6 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
     private val thread = HandlerThread("hid-send", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     private val lock = Any()
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var mods = 0
     private val keys = ArrayList<Int>()
@@ -64,15 +65,18 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
     @Volatile private var lastMouseAt = 0L
 
     private val descriptor = intArrayOf(
+        // Klavye (ID 1)
         0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
         0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
         0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
         0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
         0xC0,
+        // Fare (ID 2): 3 tuş, X/Y 16 bit (-2047..2047), tekerlek 8 bit
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00,
         0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
         0x95, 0x01, 0x75, 0x05, 0x81, 0x03,
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
+        0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
         0xC0, 0xC0
     ).map { it.toByte() }.toByteArray()
 
@@ -84,39 +88,46 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
             if (state == BluetoothProfile.STATE_CONNECTED) { host = d; log("Bağlı: ${d.name ?: d.address}") }
             else if (state == BluetoothProfile.STATE_DISCONNECTED) { host = null; log("Bağlantı yok") }
         }
+        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
+            val h = hid
+            val d = device
+            if (h == null || d == null) return
+            when (id.toInt()) {
+                1 -> h.replyReport(d, type, id, ByteArray(8))
+                2 -> h.replyReport(d, type, id, ByteArray(6))
+                else -> h.reportError(d, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
+            }
+        }
     }
 
     private val listener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             if (profile != BluetoothProfile.HID_DEVICE) return
-            log("HID profili bağlandı")
             val h = proxy as BluetoothHidDevice
             hid = h
             val sdp = BluetoothHidDeviceAppSdpSettings(
                 "Tablet Klavye", "Klavye + Touchpad", "TabletKlavye",
                 BluetoothHidDevice.SUBCLASS1_COMBO, descriptor
             )
-            h.registerApp(sdp, null, null, executor, cb)
-            log("registerApp çağrıldı")
+            h.registerApp(sdp, null, null, Executors.newSingleThreadExecutor(), cb)
         }
-        override fun onServiceDisconnected(profile: Int) { hid = null; log("HID profili koptu") }
+        override fun onServiceDisconnected(profile: Int) { hid = null }
     }
 
     fun start() {
-        log("start: adapter=${adapter != null}, enabled=${adapter?.isEnabled}")
         if (!adapter.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE))
-            log("getProfileProxy false döndü - HID desteklenmiyor olabilir")
+            log("Bu cihaz Bluetooth HID desteklemiyor")
     }
     fun stop() {
         handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
         hid?.let { it.unregisterApp(); adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
-        executor.shutdownNow()
     }
     fun bonded(): List<BluetoothDevice> = adapter.bondedDevices.toList()
     fun connect(d: BluetoothDevice) { hid?.connect(d) }
     fun rename(n: String) { adapter.name = n }
 
+    // ---------- Klavye ----------
     private fun sendKb() {
         handler.post {
             val d = host
@@ -138,6 +149,7 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
             } else {
                 keys.removeAll { it == usage }
             }
+            Unit
         }
         sendKb()
     }
@@ -151,6 +163,7 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
         scheduleMouse(true)
     }
 
+    // ---------- Fare ----------
     private val mouseFlush = Runnable {
         val d = host
         val h = hid
@@ -161,17 +174,25 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
         var more = false
         synchronized(lock) {
             mousePending = false
-            ix = fx.toInt().coerceIn(-127, 127)
-            iy = fy.toInt().coerceIn(-127, 127)
+            ix = fx.toInt().coerceIn(-2047, 2047)
+            iy = fy.toInt().coerceIn(-2047, 2047)
             iw = fw.toInt().coerceIn(-127, 127)
             fx -= ix; fy -= iy; fw -= iw
             b = btns
             more = abs(fx) >= 1f || abs(fy) >= 1f || abs(fw) >= 1f
         }
+        lastMouseAt = SystemClock.uptimeMillis()
         if (d != null && h != null && (ix != 0 || iy != 0 || iw != 0 || b != lastBtns)) {
-            h.sendReport(d, 2, byteArrayOf(b.toByte(), ix.toByte(), iy.toByte(), iw.toByte()))
+            h.sendReport(
+                d, 2,
+                byteArrayOf(
+                    b.toByte(),
+                    (ix and 0xFF).toByte(), ((ix shr 8) and 0xFF).toByte(),
+                    (iy and 0xFF).toByte(), ((iy shr 8) and 0xFF).toByte(),
+                    iw.toByte()
+                )
+            )
             lastBtns = b
-            lastMouseAt = SystemClock.uptimeMillis()
         }
         if (more) scheduleMouse(false)
     }
@@ -184,13 +205,9 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
             }
             mousePending = true
         }
-        if (edge) {
-            handler.post(mouseFlush)
-        } else {
-            val now = SystemClock.uptimeMillis()
-            val delay = maxOf(0L, lastMouseAt + MOUSE_GAP - now)
-            handler.postDelayed(mouseFlush, delay)
-        }
+        val now = SystemClock.uptimeMillis()
+        val at = if (edge) now else maxOf(now, lastMouseAt + MOUSE_GAP)
+        handler.postAtTime(mouseFlush, at)
     }
 
     fun move(dx: Float, dy: Float) { synchronized(lock) { fx += dx; fy += dy }; scheduleMouse(false) }
@@ -207,13 +224,15 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
 
 class TouchPad(c: Context, private val hid: Hid) : View(c) {
     var sens = 2.0f
-    var tapClick = true
-    var accel = true
-    private val SCROLL_GAIN = 0.08f
+    var tapClick = true      // dokununca tık (oyun modunda kapalı)
+    var accel = true         // imleç hızlanması (oyun modunda kapalı)
+    private val SCROLL_GAIN = 0.08f   // kaydırma yönü ters gelirse eksi yap: -0.08f
+    private val ACCEL_K = 1.0f        // hızlanma şiddeti (yüksek = hızlı harekette daha çok hızlanır)
     private val dens = resources.displayMetrics.density
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private var lx = 0f
     private var ly = 0f
+    private var lastT = 0L
     private var downT = 0L
     private var moved = 0f
     private var maxPtr = 0
@@ -238,32 +257,37 @@ class TouchPad(c: Context, private val hid: Hid) : View(c) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 requestUnbufferedDispatch(e)
-                downT = now; moved = 0f; maxPtr = 1; lx = e.x; ly = e.y
-                if (tapClick && now - lastTapUp < 250) { drag = true; hid.mouseButton(1, true) }
+                downT = now; moved = 0f; maxPtr = 1; lx = e.x; ly = e.y; lastT = e.eventTime
+                if (tapClick && now - lastTapUp < 200) { drag = true; hid.mouseButton(1, true) }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 maxPtr = maxOf(maxPtr, e.pointerCount)
-                lx = cx(e); ly = cy(e)
+                lx = cx(e); ly = cy(e); lastT = e.eventTime
             }
             MotionEvent.ACTION_MOVE -> {
                 val nx = cx(e)
                 val ny = cy(e)
                 val dx = (nx - lx) / dens
                 val dy = (ny - ly) / dens
-                lx = nx; ly = ny
+                val dt = (e.eventTime - lastT).coerceAtLeast(1L).toFloat()
+                lx = nx; ly = ny; lastT = e.eventTime
                 val sp = hypot(dx, dy)
                 moved += sp
-                if (e.pointerCount >= 2) {
+                if (e.pointerCount == 2) {
                     hid.scroll(dy * SCROLL_GAIN)
-                } else {
-                    val g = if (accel) sens * (1f + (sp * 0.12f).coerceAtMost(1.5f)) else sens * 1.6f
+                } else if (e.pointerCount == 1) {
+                    val speed = sp / dt   // dp / ms
+                    val g = if (accel) sens * (1f + (speed * ACCEL_K).coerceAtMost(1.5f)) else sens * 1.6f
                     hid.move(dx * g, dy * g)
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                var sx = 0f; var sy = 0f; var n = 0
+                var sx = 0f
+                var sy = 0f
+                var n = 0
                 for (i in 0 until e.pointerCount) if (i != e.actionIndex) { sx += e.getX(i); sy += e.getY(i); n++ }
                 if (n > 0) { lx = sx / n; ly = sy / n }
+                lastT = e.eventTime
             }
             MotionEvent.ACTION_UP -> {
                 if (drag) {
@@ -321,7 +345,11 @@ class MainActivity : Activity() {
 
     private fun onKey(k: K, down: Boolean) {
         if (k.mod) {
-            if (game) { hid.mod(k.code, down); paint(k, down); return }
+            if (game) {
+                // Oyun modu: normal basılı tutma
+                hid.mod(k.code, down); paint(k, down)
+                return
+            }
             if (down) {
                 downAt[k] = SystemClock.uptimeMillis()
                 if (k in latched) {
@@ -388,6 +416,7 @@ class MainActivity : Activity() {
         hid = Hid(this) { s -> runOnUiThread { status.text = s } }
         pad = TouchPad(this, hid).apply { sens = prefs.getFloat("sens", 2.0f) }
 
+        // Klavye
         kb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for ((rw, rowKeys) in layout()) {
             val row = LinearLayout(this)
@@ -400,6 +429,7 @@ class MainActivity : Activity() {
         }
         relabel()
 
+        // Sağ taraf: touchpad + büyük Sol / küçük Orta / büyük Sağ tık
         val padCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         padCol.addView(pad, LinearLayout.LayoutParams(MP, 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
         val btnRow = LinearLayout(this)
@@ -418,6 +448,7 @@ class MainActivity : Activity() {
         mb("SOL", 1, 2f); mb("Orta", 4, 0.8f); mb("SAĞ", 2, 2f)
         padCol.addView(btnRow, LinearLayout.LayoutParams(MP, dp(96)))
 
+        // Üst çubuk
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
         fun tb(t: String, f: (Button) -> Unit): Button {
             val bt = Button(this)
@@ -463,21 +494,15 @@ class MainActivity : Activity() {
 
         applyGame()
 
-        if (Build.VERSION.SDK_INT >= 31) {
-            val need = ArrayList<String>()
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.BLUETOOTH_CONNECT)
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.BLUETOOTH_ADVERTISE)
-            if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1) else hid.start()
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE), 1)
         } else hid.start()
     }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
-        val connectOk = Build.VERSION.SDK_INT < 31 ||
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (connectOk) hid.start()
-        else status.text = "Bluetooth CONNECT izni gerekli"
+        if (g.isNotEmpty() && g.all { it == PackageManager.PERMISSION_GRANTED }) hid.start()
+        else status.text = "Bluetooth izni gerekli"
     }
 
     private fun pick() {
