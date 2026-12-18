@@ -856,7 +856,7 @@ class MainActivity : Activity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun makeKey(k: K): Button {
         val b = Button(this)
-        b.text = k.label; b.textSize = 13f; b.isAllCaps = false
+        b.text = k.label; b.textSize = 16f; b.isAllCaps = false
         b.setPadding(0, 0, 0, 0)
         b.minWidth = 0; b.minHeight = 0; b.minimumWidth = 0; b.minimumHeight = 0
         b.setTextColor(Color.WHITE); b.setBackgroundColor(NORMAL)
@@ -1028,15 +1028,14 @@ class MainActivity : Activity() {
             for (key in rowKeys) {
                 val v = makeKey(key)
                 views[key] = v
-                row.addView(v, LinearLayout.LayoutParams(0, MP, key.w).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+                row.addView(v, LinearLayout.LayoutParams(0, MP, key.w).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
             }
             kb.addView(row, LinearLayout.LayoutParams(MP, 0, rw))
         }
         relabel()
 
-        // Sağ taraf: touchpad + Sol / Orta / Sağ tık
+        // Sağ taraf: Sol / Orta / Sağ tık üstte, touchpad altta
         val padCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        padCol.addView(pad, LinearLayout.LayoutParams(MP, 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
         val btnRow = LinearLayout(this)
         fun mb(t: String, mask: Int, w: Float) {
             val bt = Button(this)
@@ -1052,6 +1051,7 @@ class MainActivity : Activity() {
         }
         mb("SOL", 1, 2f); mb("Orta", 4, 0.8f); mb("SAĞ", 2, 2f)
         padCol.addView(btnRow, LinearLayout.LayoutParams(MP, dp(96)))
+        padCol.addView(pad, LinearLayout.LayoutParams(MP, 0, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
 
         // Üst çubuk
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
@@ -1085,7 +1085,7 @@ class MainActivity : Activity() {
         bar.addView(st, LinearLayout.LayoutParams(0, WC, 1f))
 
         val main = LinearLayout(this)
-        main.addView(kb, LinearLayout.LayoutParams(0, MP, 1.8f))
+        main.addView(kb, LinearLayout.LayoutParams(0, MP, 2.7f))
         main.addView(padCol, LinearLayout.LayoutParams(0, MP, 1f))
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
