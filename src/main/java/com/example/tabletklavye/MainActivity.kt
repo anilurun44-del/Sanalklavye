@@ -530,40 +530,42 @@ class AliciService : AccessibilityService() {
         }
     }
 
-    private val scrollFlush: Runnable = Runnable {
-        scrollQueued = false
-        if (scrollBusy) {
-            scrollQueued = true
-            main.postDelayed(scrollFlush, 30)
-            return@Runnable
+    private val scrollFlush = object : Runnable {
+        override fun run() {
+            scrollQueued = false
+            if (scrollBusy) {
+                scrollQueued = true
+                main.postDelayed(this, 30)
+                return
+            }
+            val a = scrollAcc.coerceIn(-1200f, 1200f)
+            scrollAcc = 0f
+            if (abs(a) < 6f) return
+            val c = cursor
+            val hgt = sh()
+            val half = minOf(abs(a), hgt * 0.6f) / 2f
+            val sign = if (a > 0f) 1f else -1f
+            val y0 = c.cy.coerceIn(half + 2f, maxOf(half + 2f, hgt - half - 2f))
+            val p = Path()
+            p.moveTo(c.cx, y0 - sign * half)
+            p.lineTo(c.cx, y0 + sign * half)
+            scrollBusy = true
+            val ok = try {
+                dispatchGesture(
+                    GestureDescription.Builder()
+                        .addStroke(GestureDescription.StrokeDescription(p, 0L, 90L))
+                        .build(),
+                    object : GestureResultCallback() {
+                        override fun onCompleted(g: GestureDescription?) { scrollDone() }
+                        override fun onCancelled(g: GestureDescription?) { scrollDone() }
+                    },
+                    null
+                )
+            } catch (e: Exception) {
+                false
+            }
+            if (!ok) scrollBusy = false
         }
-        val a = scrollAcc.coerceIn(-1200f, 1200f)
-        scrollAcc = 0f
-        if (abs(a) < 6f) return@Runnable
-        val c = cursor
-        val hgt = sh()
-        val half = minOf(abs(a), hgt * 0.6f) / 2f
-        val sign = if (a > 0f) 1f else -1f
-        val y0 = c.cy.coerceIn(half + 2f, maxOf(half + 2f, hgt - half - 2f))
-        val p = Path()
-        p.moveTo(c.cx, y0 - sign * half)
-        p.lineTo(c.cx, y0 + sign * half)
-        scrollBusy = true
-        val ok = try {
-            dispatchGesture(
-                GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(p, 0L, 90L))
-                    .build(),
-                object : GestureResultCallback() {
-                    override fun onCompleted(g: GestureDescription?) { scrollDone() }
-                    override fun onCancelled(g: GestureDescription?) { scrollDone() }
-                },
-                null
-            )
-        } catch (e: Exception) {
-            false
-        }
-        if (!ok) scrollBusy = false
     }
 
     private fun scrollDone() {
@@ -584,7 +586,8 @@ class AliciService : AccessibilityService() {
 
     // ---------- Yazı ----------
     private fun focusedEditable(): AccessibilityNodeInfo? {
-        val n = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        val root = rootInActiveWindow ?: return null
+        val n = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
         return if (n.isEditable) n else null
     }
 
