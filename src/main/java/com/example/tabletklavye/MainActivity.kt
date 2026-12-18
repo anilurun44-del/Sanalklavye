@@ -530,7 +530,7 @@ class AliciService : AccessibilityService() {
         }
     }
 
-    private val scrollFlush = Runnable {
+    private val scrollFlush: Runnable = Runnable {
         scrollQueued = false
         if (scrollBusy) {
             scrollQueued = true
