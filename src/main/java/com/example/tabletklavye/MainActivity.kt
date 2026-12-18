@@ -133,8 +133,11 @@ class Hid(private val ctx: Context, private val log: (String) -> Unit) {
     }
     fun key(usage: Int, down: Boolean) {
         synchronized(lock) {
-            if (down) { if (!keys.contains(usage)) keys.add(usage) }
-            else { keys.removeAll { it == usage } }
+            if (down) {
+                if (!keys.contains(usage)) keys.add(usage)
+            } else {
+                keys.removeAll { it == usage }
+            }
         }
         sendKb()
     }
