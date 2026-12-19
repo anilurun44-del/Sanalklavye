@@ -679,9 +679,10 @@ class AliciService : AccessibilityService() {
         val cstyle = sp.getInt("cstyle", 0)
         val csize = sp.getFloat("csize", 1f)
         if (injPref && !Inj.ready) Inj.init()
-        val rel = relMode || lockPref
         val injOk = injPref && Inj.ready
-        val hide = hidePref || (injOk && rel)
+        // İmleç sadece "gizle" veya "oyun kilidi" açıkken kaybolur.
+        // Normal göreli modda imleç görünür kalır.
+        val hide = hidePref || (injOk && lockPref)
         main.post {
             if (::cursor.isInitialized) {
                 cursor.style = cstyle
@@ -791,8 +792,12 @@ class AliciService : AccessibilityService() {
                 if (p.size >= 3) {
                     val dx = p[1].toInt() / 10f
                     val dy = p[2].toInt() / 10f
-                    if (useInj() && (relMode || lockPref)) {
-                        // Göreli hareket: imleç ekran sınırına takılmaz (oyun kamerası / imleç kilidi).
+                    if (useInj() && lockPref) {
+                        // Oyun kilidi: imleç gizli, sınırsız göreli hareket.
+                        Inj.relMove(dx * dens, dy * dens)
+                    } else if (useInj() && relMode) {
+                        // Göreli mod: giriş göreli gider, ekrandaki imleç de hareket eder.
+                        moveBy(dx, dy)
                         Inj.relMove(dx * dens, dy * dens)
                     } else {
                         moveBy(dx, dy)
@@ -805,7 +810,7 @@ class AliciService : AccessibilityService() {
                 if (p.size >= 2) {
                     val v = p[1].toInt() / 10f
                     if (useInj()) {
-                        Inj.scroll(v / 25f, cursor.cx, cursor.cy, relMode || lockPref)
+                        Inj.scroll(v / 25f, cursor.cx, cursor.cy, lockPref)
                     } else {
                         val px = v * dens
                         main.post { bumpScroll(px) }
@@ -818,7 +823,7 @@ class AliciService : AccessibilityService() {
                     val mask = p[1].toInt()
                     val down = p[2] == "1"
                     if (useInj()) {
-                        Inj.button(mask, down, cursor.cx, cursor.cy, relMode || lockPref)
+                        Inj.button(mask, down, cursor.cx, cursor.cy, lockPref)
                         if (down) main.post { if (::cursor.isInitialized) cursor.press() }
                     } else {
                         main.post {
