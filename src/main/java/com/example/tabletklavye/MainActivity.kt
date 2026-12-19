@@ -48,6 +48,15 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import android.content.pm.PackageManager
+import android.os.IBinder
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
+import rikka.shizuku.SystemServiceHelper
 
 const val NET_PORT = 47474
 
@@ -81,6 +90,222 @@ fun wifiLock(ctx: Context): WifiManager.WifiLock? {
         l
     } catch (e: Exception) {
         null
+    }
+}
+
+
+/** HID kullanım kodunu Android tuş koduna çevirir. */
+fun androidKey(hid: Int): Int = when (hid) {
+    in 0x04..0x1D -> KeyEvent.KEYCODE_A + (hid - 0x04)
+    in 0x1E..0x26 -> KeyEvent.KEYCODE_1 + (hid - 0x1E)
+    0x27 -> KeyEvent.KEYCODE_0
+    0x28 -> KeyEvent.KEYCODE_ENTER
+    0x29 -> KeyEvent.KEYCODE_ESCAPE
+    0x2A -> KeyEvent.KEYCODE_DEL
+    0x2B -> KeyEvent.KEYCODE_TAB
+    0x2C -> KeyEvent.KEYCODE_SPACE
+    0x2D -> KeyEvent.KEYCODE_MINUS
+    0x2E -> KeyEvent.KEYCODE_EQUALS
+    0x2F -> KeyEvent.KEYCODE_LEFT_BRACKET
+    0x30 -> KeyEvent.KEYCODE_RIGHT_BRACKET
+    0x31 -> KeyEvent.KEYCODE_BACKSLASH
+    0x33 -> KeyEvent.KEYCODE_SEMICOLON
+    0x34 -> KeyEvent.KEYCODE_APOSTROPHE
+    0x35 -> KeyEvent.KEYCODE_GRAVE
+    0x36 -> KeyEvent.KEYCODE_COMMA
+    0x37 -> KeyEvent.KEYCODE_PERIOD
+    0x38 -> KeyEvent.KEYCODE_SLASH
+    0x39 -> KeyEvent.KEYCODE_CAPS_LOCK
+    in 0x3A..0x45 -> KeyEvent.KEYCODE_F1 + (hid - 0x3A)
+    0x4C -> KeyEvent.KEYCODE_FORWARD_DEL
+    0x4F -> KeyEvent.KEYCODE_DPAD_RIGHT
+    0x50 -> KeyEvent.KEYCODE_DPAD_LEFT
+    0x51 -> KeyEvent.KEYCODE_DPAD_DOWN
+    0x52 -> KeyEvent.KEYCODE_DPAD_UP
+    else -> 0
+}
+
+/** Değiştirici tuş bitini (Ctrl=0, Shift=1, Alt=2, Win=3, ...) Android tuş koduna çevirir. */
+fun modKeyCode(bit: Int): Int = when (bit) {
+    0 -> KeyEvent.KEYCODE_CTRL_LEFT
+    1 -> KeyEvent.KEYCODE_SHIFT_LEFT
+    2 -> KeyEvent.KEYCODE_ALT_LEFT
+    3 -> KeyEvent.KEYCODE_META_LEFT
+    4 -> KeyEvent.KEYCODE_CTRL_RIGHT
+    5 -> KeyEvent.KEYCODE_SHIFT_RIGHT
+    6 -> KeyEvent.KEYCODE_ALT_RIGHT
+    else -> 0
+}
+
+/** Shizuku (shell yetkisi) ile gerçek fare / klavye olayı üretir. */
+object Inj {
+    @Volatile var ready = false
+    @Volatile var err = ""
+    private var im: Any? = null
+    private var meth: java.lang.reflect.Method? = null
+    private var extra = false
+    private var meta = 0
+    private var state = 0
+    private var downT = 0L
+    private var scrollAcc = 0f
+    private var relAccX = 0f
+    private var relAccY = 0f
+    private const val SRC_REL = 0x00020004
+
+    @Synchronized
+    fun init(): Boolean {
+        ready = false
+        try {
+            if (!Shizuku.pingBinder()) { err = "Shizuku çalışmıyor"; return false }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) { err = "Shizuku izni yok"; return false }
+            try { HiddenApiBypass.addHiddenApiExemptions("") } catch (t: Throwable) { }
+            val b = SystemServiceHelper.getSystemService("input")
+            if (b == null) { err = "input servisi yok"; return false }
+            val stub = Class.forName("android.hardware.input.IInputManager\$Stub")
+            val asI = stub.getMethod("asInterface", IBinder::class.java)
+            im = asI.invoke(null, ShizukuBinderWrapper(b))
+            val iface = Class.forName("android.hardware.input.IInputManager")
+            var m: java.lang.reflect.Method? = null
+            for (c in iface.methods) {
+                if (c.name == "injectInputEvent" && c.parameterTypes.size == 2) { m = c; extra = false }
+            }
+            if (m == null) {
+                for (c in iface.methods) {
+                    if (c.name == "injectInputEvent" && c.parameterTypes.size == 3) { m = c; extra = true }
+                }
+            }
+            if (m == null) { err = "injectInputEvent bulunamadı"; return false }
+            meth = m
+            downT = SystemClock.uptimeMillis()
+            ready = true
+            err = ""
+            return true
+        } catch (t: Throwable) {
+            err = t.javaClass.simpleName + ": " + (t.message ?: "")
+            return false
+        }
+    }
+
+    private fun inject(ev: InputEvent): Boolean {
+        val m = meth ?: return false
+        return try {
+            val r = if (extra) m.invoke(im, ev, 0, -1) else m.invoke(im, ev, 0)
+            val ok = if (r is Boolean) r else true
+            if (!ok) err = "olay reddedildi"
+            ok
+        } catch (t: Throwable) {
+            ready = false
+            err = "enjeksiyon hatası: " + t.javaClass.simpleName
+            false
+        }
+    }
+
+    private fun metaFor(code: Int): Int = when (code) {
+        KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+        KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON
+        KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+        KeyEvent.KEYCODE_META_LEFT -> KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+        KeyEvent.KEYCODE_META_RIGHT -> KeyEvent.META_META_ON or KeyEvent.META_META_RIGHT_ON
+        else -> 0
+    }
+
+    @Synchronized
+    fun key(code: Int, down: Boolean) {
+        if (code == 0) return
+        val mf = metaFor(code)
+        meta = if (down) meta or mf else meta and mf.inv()
+        val now = SystemClock.uptimeMillis()
+        val ev = KeyEvent(
+            now, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
+            code, 0, meta, -1, 0, 0, InputDevice.SOURCE_KEYBOARD
+        )
+        inject(ev)
+    }
+
+    private fun motion(
+        action: Int, src: Int, x: Float, y: Float, rx: Float, ry: Float,
+        scroll: Float, buttons: Int, actionBtn: Int
+    ) {
+        val now = SystemClock.uptimeMillis()
+        if (action == MotionEvent.ACTION_DOWN) downT = now
+        val pp = MotionEvent.PointerProperties()
+        pp.id = 0
+        pp.toolType = MotionEvent.TOOL_TYPE_MOUSE
+        val pc = MotionEvent.PointerCoords()
+        pc.x = x
+        pc.y = y
+        pc.pressure = if (buttons != 0) 1f else 0f
+        pc.size = 1f
+        if (src == SRC_REL) {
+            pc.setAxisValue(MotionEvent.AXIS_RELATIVE_X, rx)
+            pc.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, ry)
+        }
+        if (scroll != 0f) pc.setAxisValue(MotionEvent.AXIS_VSCROLL, scroll)
+        val ev = MotionEvent.obtain(
+            downT, now, action, 1, arrayOf(pp), arrayOf(pc),
+            meta, buttons, 1f, 1f, 0, 0, src, 0
+        )
+        if (actionBtn != 0) ev.setActionButton(actionBtn)
+        try { inject(ev) } finally { ev.recycle() }
+    }
+
+    /** Göreli fare hareketi (oyun modu). Birimler piksel. */
+    @Synchronized
+    fun relMove(dx: Float, dy: Float) {
+        relAccX += dx
+        relAccY += dy
+        val ix = relAccX.toInt()
+        val iy = relAccY.toInt()
+        if (ix == 0 && iy == 0) return
+        relAccX -= ix
+        relAccY -= iy
+        motion(MotionEvent.ACTION_MOVE, SRC_REL, ix.toFloat(), iy.toFloat(), ix.toFloat(), iy.toFloat(), 0f, state, 0)
+    }
+
+    /** Mutlak imleç konumu (masaüstü modu). */
+    @Synchronized
+    fun absMove(x: Float, y: Float) {
+        val act = if (state != 0) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
+        motion(act, InputDevice.SOURCE_MOUSE, x, y, 0f, 0f, 0f, state, 0)
+    }
+
+    @Synchronized
+    fun button(mask: Int, down: Boolean, x: Float, y: Float, rel: Boolean) {
+        val src = if (rel) SRC_REL else InputDevice.SOURCE_MOUSE
+        val px = if (rel) 0f else x
+        val py = if (rel) 0f else y
+        if (down) {
+            val first = state == 0
+            state = state or mask
+            if (first) motion(MotionEvent.ACTION_DOWN, src, px, py, 0f, 0f, 0f, state, 0)
+            motion(MotionEvent.ACTION_BUTTON_PRESS, src, px, py, 0f, 0f, 0f, state, mask)
+        } else {
+            if ((state and mask) == 0) return
+            state = state and mask.inv()
+            motion(MotionEvent.ACTION_BUTTON_RELEASE, src, px, py, 0f, 0f, 0f, state, mask)
+            if (state == 0) motion(MotionEvent.ACTION_UP, src, px, py, 0f, 0f, 0f, 0, 0)
+        }
+    }
+
+    @Synchronized
+    fun scroll(v: Float, x: Float, y: Float, rel: Boolean) {
+        scrollAcc += v
+        if (abs(scrollAcc) < 0.3f) return
+        val s = scrollAcc.coerceIn(-5f, 5f)
+        scrollAcc = 0f
+        val src = if (rel) SRC_REL else InputDevice.SOURCE_MOUSE
+        motion(MotionEvent.ACTION_SCROLL, src, if (rel) 0f else x, if (rel) 0f else y, 0f, 0f, s, state, 0)
+    }
+
+    fun test(): String {
+        if (!init()) return "Başarısız: " + err
+        val now = SystemClock.uptimeMillis()
+        val a = inject(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        val b = inject(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        return if (a && b) "Tamam: olaylar enjekte edildi" else "Başarısız: " + err
     }
 }
 
@@ -192,6 +417,8 @@ class Net(private val onStatus: (String) -> Unit) {
         h.postDelayed({ rawSend(q) }, 12)
     }
 
+    fun key(code: Int, down: Boolean) = critical("K $code ${if (down) 1 else 0}")
+
     fun mouse(mask: Int, down: Boolean) = critical("B $mask ${if (down) 1 else 0}")
 
     fun click(mask: Int) {
@@ -210,6 +437,7 @@ class Net(private val onStatus: (String) -> Unit) {
 class TouchPad(c: Context, private val net: Net) : View(c) {
     var sens = 2.0f
     var tapClick = true
+    var accel = true
     private val SCROLL_GAIN = 1.5f    // kaydırma yönü ters gelirse eksi yap: -1.5f
     private val ACCEL_K = 1.0f        // hızlanma şiddeti
     private val dens = resources.displayMetrics.density
@@ -261,7 +489,7 @@ class TouchPad(c: Context, private val net: Net) : View(c) {
                     net.scroll(dy * SCROLL_GAIN)
                 } else if (e.pointerCount == 1) {
                     val speed = sp / dt
-                    val g = sens * (1f + (speed * ACCEL_K).coerceAtMost(1.5f))
+                    val g = if (accel) sens * (1f + (speed * ACCEL_K).coerceAtMost(1.5f)) else sens * 1.6f
                     net.move(dx * g, dy * g)
                 }
             }
@@ -354,6 +582,20 @@ class AliciService : AccessibilityService() {
 
     private val dens: Float get() = resources.displayMetrics.density
 
+    @Volatile private var injPref = false
+    @Volatile private var relMode = false
+
+    private fun useInj(): Boolean = injPref && Inj.ready
+
+    private fun refreshCfg() {
+        val sp = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+        injPref = sp.getBoolean("inj", false)
+        relMode = sp.getBoolean("rel", false)
+        if (injPref && !Inj.ready) Inj.init()
+        val hide = injPref && Inj.ready && relMode
+        main.post { if (::cursor.isInitialized) cursor.visibility = if (hide) View.INVISIBLE else View.VISIBLE }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         running = true
@@ -378,6 +620,7 @@ class AliciService : AccessibilityService() {
             wm = w
             w.addView(cursor, lp)
         } catch (e: Exception) { }
+        refreshCfg()
         startListener()
     }
 
@@ -443,16 +686,31 @@ class AliciService : AccessibilityService() {
             'H' -> {
                 val s = sock
                 if (s != null) s.send(DatagramPacket(ACK, ACK.size, pkt.address, pkt.port))
+                refreshCfg()
             }
             'M' -> {
                 val p = body.split(' ')
-                if (p.size >= 3) moveBy(p[1].toInt() / 10f, p[2].toInt() / 10f)
+                if (p.size >= 3) {
+                    val dx = p[1].toInt() / 10f
+                    val dy = p[2].toInt() / 10f
+                    if (useInj() && relMode) {
+                        Inj.relMove(dx * dens, dy * dens)
+                    } else {
+                        moveBy(dx, dy)
+                        if (useInj()) Inj.absMove(cursor.cx, cursor.cy)
+                    }
+                }
             }
             'S' -> {
                 val p = body.split(' ')
                 if (p.size >= 2) {
-                    val px = p[1].toInt() / 10f * dens
-                    main.post { bumpScroll(px) }
+                    val v = p[1].toInt() / 10f
+                    if (useInj()) {
+                        Inj.scroll(v / 25f, cursor.cx, cursor.cy, relMode)
+                    } else {
+                        val px = v * dens
+                        main.post { bumpScroll(px) }
+                    }
                 }
             }
             'B' -> {
@@ -460,17 +718,25 @@ class AliciService : AccessibilityService() {
                 if (p.size >= 3) {
                     val mask = p[1].toInt()
                     val down = p[2] == "1"
-                    main.post { button(mask, down) }
+                    if (useInj()) {
+                        Inj.button(mask, down, cursor.cx, cursor.cy, relMode)
+                    } else {
+                        main.post { button(mask, down) }
+                    }
                 }
             }
+            'K' -> {
+                val p = body.split(' ')
+                if (p.size >= 3 && useInj()) Inj.key(p[1].toInt(), p[2] == "1")
+            }
             'T' -> {
-                if (body.length >= 3) {
+                if (body.length >= 3 && !useInj()) {
                     val t = body.substring(2)
                     main.post { insertText(t) }
                 }
             }
             'C' -> {
-                if (body.length >= 3) {
+                if (body.length >= 3 && !useInj()) {
                     val c = body.substring(2)
                     main.post { command(c) }
                 }
@@ -705,6 +971,7 @@ class MainActivity : Activity() {
     private var caps = false
     private var trLabels = false
     private var repeatKey: K? = null
+    private var game = false
 
     private val NORMAL = 0xFF2B3440.toInt()
     private val ACTIVE = 0xFF3DDC84.toInt()
@@ -747,7 +1014,15 @@ class MainActivity : Activity() {
     )
 
     private fun paint(k: K, on: Boolean) { views[k]?.setBackgroundColor(if (on) ACTIVE else NORMAL) }
-    private fun setMod(bit: Int, on: Boolean) { mods = if (on) mods or (1 shl bit) else mods and (1 shl bit).inv() }
+
+    private fun setMod(bit: Int, on: Boolean) {
+        val was = (mods and (1 shl bit)) != 0
+        mods = if (on) mods or (1 shl bit) else mods and (1 shl bit).inv()
+        if (was != on) {
+            val kc = modKeyCode(bit)
+            if (kc != 0) net?.key(kc, on)
+        }
+    }
 
     // ---------- Tuş -> yazı dönüşümü ----------
     private fun charFor(k: K, shift: Boolean, altgr: Boolean): String? {
@@ -819,6 +1094,11 @@ class MainActivity : Activity() {
         if (k.mod) {
             if (k.code == 3) {            // Win = ana ekran
                 if (down) { paint(k, true); net?.critical("C HOME") } else paint(k, false)
+                net?.key(KeyEvent.KEYCODE_META_LEFT, down)
+                return
+            }
+            if (game) {                   // Oyun modu: normal basılı tutma
+                setMod(k.code, down); paint(k, down)
                 return
             }
             if (down) {
@@ -833,14 +1113,18 @@ class MainActivity : Activity() {
             }
         } else if (k.code == 0x39) {      // Caps Lock
             if (down) { caps = !caps; paint(k, caps) }
+            net?.key(KeyEvent.KEYCODE_CAPS_LOCK, down)
         } else {
+            val ak = androidKey(k.code)
             if (down) {
                 paint(k, true)
                 sendKey(k)
+                if (ak != 0) net?.key(ak, true)
                 startRepeat(k)
             } else {
                 paint(k, false)
                 stopRepeat(k)
+                if (ak != 0) net?.key(ak, false)
                 if (latched.isNotEmpty()) {
                     for (x in latched) { setMod(x.code, false); paint(x, false) }
                     latched.clear()
@@ -927,6 +1211,14 @@ class MainActivity : Activity() {
         return out
     }
 
+    private fun shizukuState(): String = try {
+        if (!Shizuku.pingBinder()) "Çalışmıyor (Shizuku uygulamasını başlat)"
+        else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) "Çalışıyor, izin verilmedi"
+        else "Hazır ✔"
+    } catch (e: Throwable) {
+        "Bulunamadı"
+    }
+
     private fun showReceiver() {
         leaveScreen()
         screen = 2
@@ -962,6 +1254,39 @@ class MainActivity : Activity() {
             "Açılmıyorsa (gri): Uygulama bilgisi → sağ üst ⋮ → \"Kısıtlanmış ayarlara izin ver\", sonra tekrar dene. " +
                     "Pil ayarında bu uygulamaya \"Kısıtlama yok\" ver.", 12f, 0xFFAAAAAA.toInt()
         )
+        val inj = prefs.getBoolean("inj", false)
+        val rel = prefs.getBoolean("rel", false)
+        tv("Shizuku: " + shizukuState(), 15f, ACTIVE)
+        tv(
+            "Gerçek giriş: " + (if (inj) "AÇIK" else "KAPALI") +
+                    (if (inj && !Inj.ready) "  (hazır değil: " + Inj.err + ")" else "") +
+                    "\nFare modu: " + (if (rel) "Göreli (oyun)" else "Mutlak (masaüstü)"),
+            15f, Color.WHITE
+        )
+        btn("1) Shizuku izni iste") {
+            try {
+                Shizuku.requestPermission(1001)
+            } catch (e: Throwable) {
+                Toast.makeText(this, "Shizuku çalışmıyor", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btn("2) Gerçek giriş aç/kapat") {
+            prefs.edit().putBoolean("inj", !inj).apply()
+            if (!inj) Inj.init()
+            showReceiver()
+        }
+        btn("3) Fare modu değiştir") {
+            prefs.edit().putBoolean("rel", !rel).apply()
+            showReceiver()
+        }
+        btn("Enjeksiyon testi") {
+            Toast.makeText(this, Inj.test(), Toast.LENGTH_LONG).show()
+            showReceiver()
+        }
+        btn("Shizuku uygulamasını aç") {
+            val i = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+            if (i != null) startActivity(i) else Toast.makeText(this, "Shizuku kurulu değil", Toast.LENGTH_SHORT).show()
+        }
         btn("Erişilebilirlik ayarlarını aç") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btn("Uygulama bilgisi (kısıtlı ayar izni)") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
@@ -1008,6 +1333,7 @@ class MainActivity : Activity() {
         screen = 1
         prefs.edit().putInt("mode", 1).apply()
         trLabels = prefs.getBoolean("tr", false)
+        game = prefs.getBoolean("game", false)
         wl = wifiLock(this)
 
         val st = TextView(this).apply {
@@ -1019,7 +1345,7 @@ class MainActivity : Activity() {
         val savedIp = prefs.getString("ip", "") ?: ""
         if (savedIp.isNotEmpty()) n.setTarget(savedIp, prefs.getString("spin", "") ?: "")
 
-        pad = TouchPad(this, n).apply { sens = prefs.getFloat("sens", 2.0f) }
+        pad = TouchPad(this, n).apply { sens = prefs.getFloat("sens", 2.0f); tapClick = !game; accel = !game }
 
         // Klavye
         kb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1080,6 +1406,13 @@ class MainActivity : Activity() {
             trLabels = !trLabels
             prefs.edit().putBoolean("tr", trLabels).apply()
             relabel()
+        }
+        tb(if (game) "Oyun: Açık" else "Oyun: Kapalı") { bt ->
+            game = !game
+            prefs.edit().putBoolean("game", game).apply()
+            bt.text = if (game) "Oyun: Açık" else "Oyun: Kapalı"
+            pad.tapClick = !game
+            pad.accel = !game
         }
         tb("Mod") { prefs.edit().putInt("mode", 0).apply(); showModeScreen() }
         bar.addView(st, LinearLayout.LayoutParams(0, WC, 1f))
