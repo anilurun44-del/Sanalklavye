@@ -527,24 +527,72 @@ class CursorView(c: Context) : View(c) {
     @Volatile var cx = 0f
     @Volatile var cy = 0f
     private var placed = false
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.FILL }
+
+    // 0 = Windows, 1 = macOS, 2 = Linux
+    @Volatile var style = 0
+    @Volatile var scale = 1f
+    @Volatile var hidden = false
+    @Volatile var locked = false
+
+    private val dens = resources.displayMetrics.density
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK; style = Paint.Style.STROKE
-        strokeWidth = 2.5f * resources.displayMetrics.density
+        style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
-    private val arrow = Path()
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val winPath = Path()
+    private val macPath = Path()
+    private val linuxPath = Path()
+    private var pressAt = 0L
+    private var press = 0
+
+    private val pressAnim = object : Runnable {
+        override fun run() {
+            val t = (SystemClock.uptimeMillis() - pressAt) / 280f
+            if (t >= 1f) { press = 0; invalidate(); return }
+            invalidate()
+            postOnAnimation(this)
+        }
+    }
 
     init {
-        val d = resources.displayMetrics.density
-        arrow.moveTo(0f, 0f)
-        arrow.lineTo(0f, 24f * d)
-        arrow.lineTo(6f * d, 18.5f * d)
-        arrow.lineTo(11f * d, 29f * d)
-        arrow.lineTo(15f * d, 27f * d)
-        arrow.lineTo(10f * d, 17f * d)
-        arrow.lineTo(18f * d, 17f * d)
-        arrow.close()
+        val d = dens
+        winPath.moveTo(0f, 0f)
+        winPath.lineTo(0f, 24f * d)
+        winPath.lineTo(6f * d, 18.5f * d)
+        winPath.lineTo(11f * d, 29f * d)
+        winPath.lineTo(15f * d, 27f * d)
+        winPath.lineTo(10f * d, 17f * d)
+        winPath.lineTo(18f * d, 17f * d)
+        winPath.close()
+
+        macPath.moveTo(0f, 0f)
+        macPath.lineTo(0f, 25f * d)
+        macPath.lineTo(5.8f * d, 19.5f * d)
+        macPath.lineTo(10.6f * d, 30f * d)
+        macPath.lineTo(14.8f * d, 28f * d)
+        macPath.lineTo(10f * d, 17.8f * d)
+        macPath.lineTo(18.5f * d, 17.8f * d)
+        macPath.close()
+
+        linuxPath.moveTo(0f, 0f)
+        linuxPath.lineTo(0f, 26f * d)
+        linuxPath.lineTo(5.5f * d, 21f * d)
+        linuxPath.lineTo(9.5f * d, 31f * d)
+        linuxPath.lineTo(13f * d, 29.5f * d)
+        linuxPath.lineTo(9f * d, 19.5f * d)
+        linuxPath.lineTo(16.5f * d, 19.5f * d)
+        linuxPath.close()
+    }
+
+    /** Tıklama animasyonunu başlatır. */
+    fun press() {
+        pressAt = SystemClock.uptimeMillis()
+        press = 1
+        removeCallbacks(pressAnim)
+        postOnAnimation(pressAnim)
     }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
@@ -555,11 +603,40 @@ class CursorView(c: Context) : View(c) {
     }
 
     override fun onDraw(cv: Canvas) {
+        val path = when (style) {
+            1 -> macPath
+            2 -> linuxPath
+            else -> winPath
+        }
+        val s = scale.coerceIn(0.5f, 2.5f)
+        val pressT = if (press > 0 && pressAt > 0L)
+            ((SystemClock.uptimeMillis() - pressAt) / 280f).coerceIn(0f, 1f) else 1f
+        val shrink = if (pressT < 1f) 1f - 0.18f * kotlin.math.sin(pressT * 3.1415927f) else 1f
+
         cv.save()
         cv.translate(cx, cy)
-        cv.drawPath(arrow, fill)
-        cv.drawPath(arrow, edge)
+        cv.scale(s * shrink, s * shrink)
+        if (style == 0) {
+            fill.color = Color.WHITE
+            edge.color = Color.BLACK
+            edge.strokeWidth = 2.2f * dens / s
+        } else {
+            fill.color = Color.BLACK
+            edge.color = Color.WHITE
+            edge.strokeWidth = (if (style == 1) 2.4f else 2.0f) * dens / s
+        }
+        cv.drawPath(path, fill)
+        cv.drawPath(path, edge)
         cv.restore()
+
+        if (pressT < 1f) {
+            val r = (8f + 24f * pressT) * dens * s
+            ring.strokeWidth = 2.5f * dens
+            ring.color = Color.argb((170 * (1f - pressT)).toInt(), 255, 255, 255)
+            cv.drawCircle(cx, cy, r, ring)
+            ring.color = Color.argb((130 * (1f - pressT)).toInt(), 61, 220, 132)
+            cv.drawCircle(cx, cy, r * 0.62f, ring)
+        }
     }
 }
 
@@ -588,6 +665,8 @@ class AliciService : AccessibilityService() {
 
     @Volatile private var injPref = false
     @Volatile private var relMode = false
+    @Volatile private var lockPref = false
+    @Volatile private var hidePref = false
 
     private fun useInj(): Boolean = injPref && Inj.ready
 
@@ -595,9 +674,24 @@ class AliciService : AccessibilityService() {
         val sp = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         injPref = sp.getBoolean("inj", false)
         relMode = sp.getBoolean("rel", false)
+        lockPref = sp.getBoolean("clock", false)
+        hidePref = sp.getBoolean("chide", false)
+        val cstyle = sp.getInt("cstyle", 0)
+        val csize = sp.getFloat("csize", 1f)
         if (injPref && !Inj.ready) Inj.init()
-        val hide = injPref && Inj.ready && relMode
-        main.post { if (::cursor.isInitialized) cursor.visibility = if (hide) View.INVISIBLE else View.VISIBLE }
+        val rel = relMode || lockPref
+        val injOk = injPref && Inj.ready
+        val hide = hidePref || (injOk && rel)
+        main.post {
+            if (::cursor.isInitialized) {
+                cursor.style = cstyle
+                cursor.scale = csize
+                cursor.hidden = hidePref
+                cursor.locked = lockPref
+                cursor.visibility = if (hide) View.INVISIBLE else View.VISIBLE
+                cursor.invalidate()
+            }
+        }
     }
 
     override fun onServiceConnected() {
@@ -697,7 +791,8 @@ class AliciService : AccessibilityService() {
                 if (p.size >= 3) {
                     val dx = p[1].toInt() / 10f
                     val dy = p[2].toInt() / 10f
-                    if (useInj() && relMode) {
+                    if (useInj() && (relMode || lockPref)) {
+                        // Göreli hareket: imleç ekran sınırına takılmaz (oyun kamerası / imleç kilidi).
                         Inj.relMove(dx * dens, dy * dens)
                     } else {
                         moveBy(dx, dy)
@@ -710,7 +805,7 @@ class AliciService : AccessibilityService() {
                 if (p.size >= 2) {
                     val v = p[1].toInt() / 10f
                     if (useInj()) {
-                        Inj.scroll(v / 25f, cursor.cx, cursor.cy, relMode)
+                        Inj.scroll(v / 25f, cursor.cx, cursor.cy, relMode || lockPref)
                     } else {
                         val px = v * dens
                         main.post { bumpScroll(px) }
@@ -723,9 +818,13 @@ class AliciService : AccessibilityService() {
                     val mask = p[1].toInt()
                     val down = p[2] == "1"
                     if (useInj()) {
-                        Inj.button(mask, down, cursor.cx, cursor.cy, relMode)
+                        Inj.button(mask, down, cursor.cx, cursor.cy, relMode || lockPref)
+                        if (down) main.post { if (::cursor.isInitialized) cursor.press() }
                     } else {
-                        main.post { button(mask, down) }
+                        main.post {
+                            button(mask, down)
+                            if (down) cursor.press()
+                        }
                     }
                 }
             }
@@ -1283,6 +1382,51 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("rel", !rel).apply()
             showReceiver()
         }
+        tv("İMLEC AYARLARI", 16f, 0xFFAAAAAA.toInt())
+        val cstyle = prefs.getInt("cstyle", 0)
+        val styleRow = LinearLayout(this)
+        fun styleBtn(t: String, idx: Int) {
+            val bt = bigBtn(t) {
+                prefs.edit().putInt("cstyle", idx).apply()
+                showReceiver()
+            }
+            bt.setTextColor(if (cstyle == idx) ACTIVE else Color.WHITE)
+            bt.setBackgroundColor(if (cstyle == idx) 0xFF1F4D33.toInt() else NORMAL)
+            styleRow.addView(bt, LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        }
+        styleBtn("Windows", 0)
+        styleBtn("Mac", 1)
+        styleBtn("Linux", 2)
+        col.addView(styleRow, LinearLayout.LayoutParams(MP, WC).apply { setMargins(0, dp(4), 0, 0) })
+        tv("İmleç stili: " + when (cstyle) { 1 -> "Mac OS"; 2 -> "Linux"; else -> "Windows" }, 13f, 0xFFAAAAAA.toInt())
+        val chide = prefs.getBoolean("chide", false)
+        val clock = prefs.getBoolean("clock", false)
+        tv(String.format(Locale.US, "İmleç boyutu: %.2f×", prefs.getFloat("csize", 1f)), 13f, 0xFFAAAAAA.toInt())
+        btn("İmleç gizle: " + (if (chide) "AÇIK (gizli)" else "KAPALI (görünür)")) {
+            prefs.edit().putBoolean("chide", !chide).apply()
+            showReceiver()
+        }
+        btn("İmleç kilidi (oyun): " + (if (clock) "AÇIK" else "KAPALI")) {
+            prefs.edit().putBoolean("clock", !clock).apply()
+            showReceiver()
+        }
+        tv(
+            "İmleç kilidi açıkken imleç ekrandan kaybolur ve sınırsız hareket eder (oyun kamerası). " +
+                    "Bu özellik Shizuku gerçek giriş ile çalışır.",
+            12f, 0xFFAAAAAA.toInt()
+        )
+        val sizeRow = LinearLayout(this)
+        fun sizeBtn(t: String, d: Float) {
+            val bt = bigBtn(t) {
+                val cur = prefs.getFloat("csize", 1f)
+                prefs.edit().putFloat("csize", (cur + d).coerceIn(0.5f, 2.5f)).apply()
+                showReceiver()
+            }
+            sizeRow.addView(bt, LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        }
+        sizeBtn("İmleci Küçült −", -0.15f)
+        sizeBtn("İmleci Büyüt +", 0.15f)
+        col.addView(sizeRow, LinearLayout.LayoutParams(MP, WC).apply { setMargins(0, dp(6), 0, 0) })
         btn("Enjeksiyon testi") {
             Toast.makeText(this, Inj.test(), Toast.LENGTH_LONG).show()
             showReceiver()
