@@ -248,7 +248,11 @@ object Inj {
             downT, now, action, 1, arrayOf(pp), arrayOf(pc),
             meta, buttons, 1f, 1f, 0, 0, src, 0
         )
-        if (actionBtn != 0) ev.setActionButton(actionBtn)
+        if (actionBtn != 0) {
+            try {
+                MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType).invoke(ev, actionBtn)
+            } catch (t: Throwable) { }
+        }
         try { inject(ev) } finally { ev.recycle() }
     }
 
