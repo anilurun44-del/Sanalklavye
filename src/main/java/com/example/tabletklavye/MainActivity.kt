@@ -200,6 +200,17 @@ object Inj {
         }
     }
 
+    /** Oyun kolu tuşu (SOURCE_GAMEPAD) gönderir. */
+    @Synchronized
+    fun padKey(code: Int, down: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val ev = KeyEvent(
+            now, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
+            code, 0, meta, -1, 0, 0, InputDevice.SOURCE_GAMEPAD
+        )
+        inject(ev)
+    }
+
     private fun metaFor(code: Int): Int = when (code) {
         KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
         KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
@@ -422,6 +433,8 @@ class Net(private val onStatus: (String) -> Unit) {
     }
 
     fun key(code: Int, down: Boolean) = critical("K $code ${if (down) 1 else 0}")
+
+    fun padKey(code: Int, down: Boolean) = critical("G $code ${if (down) 1 else 0}")
 
     fun mouse(mask: Int, down: Boolean) = critical("B $mask ${if (down) 1 else 0}")
 
@@ -837,6 +850,10 @@ class AliciService : AccessibilityService() {
                 val p = body.split(' ')
                 if (p.size >= 3 && useInj()) Inj.key(p[1].toInt(), p[2] == "1")
             }
+            'G' -> {
+                val p = body.split(' ')
+                if (p.size >= 3 && useInj()) Inj.padKey(p[1].toInt(), p[2] == "1")
+            }
             'T' -> {
                 if (body.length >= 3 && !useInj()) {
                     val t = body.substring(2)
@@ -1080,6 +1097,10 @@ class MainActivity : Activity() {
     private var trLabels = false
     private var repeatKey: K? = null
     private var game = false
+    private var gEdit = false
+    private var arrowRunning = false
+    private var arrowDx = 0
+    private var arrowDy = 0
 
     private val NORMAL = 0xFF2B3440.toInt()
     private val ACTIVE = 0xFF3DDC84.toInt()
@@ -1270,6 +1291,7 @@ class MainActivity : Activity() {
     }
 
     private fun leaveScreen() {
+        arrowRunning = false
         ui.removeCallbacksAndMessages(null)
         net?.stop()
         net = null
@@ -1277,6 +1299,191 @@ class MainActivity : Activity() {
         wl = null
         views.clear(); latched.clear(); downAt.clear()
         mods = 0; repeatKey = null; statusView = null
+    }
+
+    // ---------- Gamepad tuş eşleme ----------
+    private val GP_DEF = mapOf(
+        "UP" to "G:19", "DOWN" to "G:20", "LEFT" to "G:21", "RIGHT" to "G:22",
+        "A" to "G:96", "B" to "G:97", "X" to "G:99", "Y" to "G:100",
+        "L1" to "G:102", "R1" to "G:103", "L2" to "G:104", "R2" to "G:105",
+        "SELECT" to "G:109", "START" to "G:108"
+    )
+
+    private fun gpCode(id: String): String =
+        prefs.getString("gm_$id", GP_DEF[id] ?: "G:96") ?: "G:96"
+
+    private fun gpLabel(m: String): String {
+        val p = m.split(":")
+        val type = p.getOrNull(0) ?: "G"
+        val code = p.getOrNull(1)?.toIntOrNull() ?: 0
+        if (type == "G") return when (code) {
+            96 -> "A"; 97 -> "B"; 99 -> "X"; 100 -> "Y"
+            102 -> "L1"; 103 -> "R1"; 104 -> "L2"; 105 -> "R2"
+            108 -> "START"; 109 -> "SELECT"
+            19 -> "↑"; 20 -> "↓"; 21 -> "←"; 22 -> "→"
+            else -> "G$code"
+        }
+        return when (code) {
+            62 -> "SPACE"; 66 -> "ENTER"; 111 -> "ESC"; 59 -> "SHIFT"; 113 -> "CTRL"
+            57 -> "ALT"; 61 -> "TAB"; 67 -> "BS"
+            19 -> "↑K"; 20 -> "↓K"; 21 -> "←K"; 22 -> "→K"
+            else -> if (code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z)
+                ('a' + (code - KeyEvent.KEYCODE_A)).uppercaseChar().toString()
+            else if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9)
+                (code - KeyEvent.KEYCODE_0).toString()
+            else "K$code"
+        }
+    }
+
+    private fun gpSend(id: String, down: Boolean) {
+        val p = gpCode(id).split(":")
+        val type = p.getOrNull(0) ?: return
+        val code = p.getOrNull(1)?.toIntOrNull() ?: return
+        if (type == "G") net?.padKey(code, down) else net?.key(code, down)
+    }
+
+    private fun parseGp(s: String): String? {
+        val t = s.trim()
+        if (t.isEmpty()) return null
+        val up = t.uppercase(Locale.US)
+        val pad = mapOf(
+            "A" to 96, "B" to 97, "X" to 99, "Y" to 100,
+            "L1" to 102, "R1" to 103, "L2" to 104, "R2" to 105,
+            "START" to 108, "SELECT" to 109,
+            "UP" to 19, "DOWN" to 20, "LEFT" to 21, "RIGHT" to 22
+        )
+        pad[up]?.let { return "G:$it" }
+        val kb = mapOf(
+            "SPACE" to 62, "ENTER" to 66, "ESC" to 111, "ESCAPE" to 111,
+            "SHIFT" to 59, "CTRL" to 113, "ALT" to 57, "TAB" to 61, "BACKSPACE" to 67,
+            "UP_ARROW" to 19, "DOWN_ARROW" to 20, "LEFT_ARROW" to 21, "RIGHT_ARROW" to 22
+        )
+        kb[up]?.let { return "K:$it" }
+        if (t.length == 1) {
+            val c = t[0].lowercaseChar()
+            if (c in 'a'..'z') return "K:" + (KeyEvent.KEYCODE_A + (c - 'a'))
+            if (c in '0'..'9') return "K:" + (KeyEvent.KEYCODE_0 + (c - '0'))
+        }
+        val parts = up.split(":")
+        if (parts.size == 2 && (parts[0] == "G" || parts[0] == "K")) {
+            val n = parts[1].toIntOrNull() ?: return null
+            if (n > 0) return parts[0] + ":" + n
+        }
+        return null
+    }
+
+    private fun gpEditDialog(id: String) {
+        val e = EditText(this).apply {
+            hint = "A/B/X/Y/L1/R1/L2/R2/START/SELECT/UP veya w,a,s,d,space,enter"
+            setText(gpCode(id))
+        }
+        val box = LinearLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(e)
+        }
+        AlertDialog.Builder(this).setTitle("Tuş: $id").setView(box)
+            .setPositiveButton("Kaydet") { _, _ ->
+                val m = parseGp(e.text.toString())
+                if (m == null) Toast.makeText(this, "Geçersiz tuş. Örnek: A, L1, w, space", Toast.LENGTH_LONG).show()
+                else { prefs.edit().putString("gm_$id", m).apply(); showGamepad() }
+            }
+            .setNegativeButton("İptal", null)
+            .setNeutralButton("Sıfırla") { _, _ ->
+                prefs.edit().remove("gm_$id").apply()
+                showGamepad()
+            }
+            .show()
+    }
+
+    private fun gpButton(id: String): Button {
+        val b = Button(this)
+        b.text = if (gEdit) "$id\n" + gpLabel(gpCode(id)) else gpLabel(gpCode(id))
+        b.textSize = if (gEdit) 12f else 20f
+        b.isAllCaps = false
+        b.setPadding(0, 0, 0, 0)
+        b.minWidth = 0; b.minHeight = 0; b.minimumWidth = 0; b.minimumHeight = 0
+        b.setTextColor(Color.WHITE); b.setBackgroundColor(NORMAL)
+        b.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (gEdit) gpEditDialog(id)
+                    else {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        b.setBackgroundColor(ACTIVE)
+                        gpSend(id, true)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!gEdit) { b.setBackgroundColor(NORMAL); gpSend(id, false) }
+                }
+            }
+            true
+        }
+        return b
+    }
+
+    // ---------- Klavye: 8 yönlü imleç tuşları ----------
+    private val arrowTick = object : Runnable {
+        override fun run() {
+            if (!arrowRunning) return
+            net?.move(arrowDx * 16f, arrowDy * 16f)
+            ui.postDelayed(this, 20)
+        }
+    }
+
+    private fun startArrow(dx: Int, dy: Int) {
+        arrowDx = dx; arrowDy = dy
+        if (!arrowRunning) {
+            arrowRunning = true
+            ui.removeCallbacks(arrowTick)
+            ui.post(arrowTick)
+        }
+    }
+
+    private fun stopArrow() {
+        arrowRunning = false
+        ui.removeCallbacks(arrowTick)
+    }
+
+    private fun arrowBtn(label: String, dx: Int, dy: Int): Button {
+        val b = Button(this)
+        b.text = label; b.textSize = 28f; b.isAllCaps = false
+        b.setPadding(0, 0, 0, 0)
+        b.minWidth = 0; b.minHeight = 0; b.minimumWidth = 0; b.minimumHeight = 0
+        b.setTextColor(Color.WHITE); b.setBackgroundColor(NORMAL)
+        b.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    v.setBackgroundColor(ACTIVE)
+                    startArrow(dx, dy)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.setBackgroundColor(NORMAL)
+                    stopArrow()
+                }
+            }
+            true
+        }
+        return b
+    }
+
+    private fun buildArrowKeys() {
+        val grid = listOf(
+            Triple("↖", -1, -1), Triple("↑", 0, -1), Triple("↗", 1, -1),
+            Triple("←", -1, 0), Triple("", 0, 0), Triple("→", 1, 0),
+            Triple("↙", -1, 1), Triple("↓", 0, 1), Triple("↘", 1, 1)
+        )
+        for (row in grid.chunked(3)) {
+            val r = LinearLayout(this)
+            for ((lbl, dx, dy) in row) {
+                val v: View = if (lbl.isEmpty()) TextView(this).apply {
+                    text = "YÖN"; gravity = Gravity.CENTER; setTextColor(0xFFAAAAAA.toInt()); textSize = 14f
+                } else arrowBtn(lbl, dx, dy)
+                r.addView(v, LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            }
+            kb.addView(r, LinearLayout.LayoutParams(MP, 0, 1f))
+        }
     }
 
     // ---------- Mod seçimi ----------
@@ -1293,7 +1500,12 @@ class MainActivity : Activity() {
             text = "Tablet Klavye (Wi-Fi)"; setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
         })
         val lp = LinearLayout.LayoutParams(MP, WC).apply { setMargins(0, dp(12), 0, 0) }
-        root.addView(bigBtn("GÖNDERİCİ\nKlavye + touchpad bu cihazda") {
+        root.addView(bigBtn("GÖNDERİCİ - KLAVYE\nKlavye + touchpad bu cihazda") {
+            prefs.edit().putInt("send", 0).apply()
+            showSender()
+        }, lp)
+        root.addView(bigBtn("GÖNDERİCİ - GAMEPAD\nOyun kolu + touchpad bu cihazda") {
+            prefs.edit().putInt("send", 1).apply()
             showSender()
         }, lp)
         root.addView(bigBtn("ALICI\nBu cihaz kontrol edilecek") {
@@ -1482,6 +1694,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun showSender() {
+        if (prefs.getInt("send", 0) == 1) { showGamepad(); return }
         leaveScreen()
         screen = 1
         prefs.edit().putInt("mode", 1).apply()
@@ -1501,17 +1714,22 @@ class MainActivity : Activity() {
         pad = TouchPad(this, n).apply { sens = prefs.getFloat("sens", 2.0f); tapClick = !game; accel = !game }
 
         // Klavye
+        val arrowLayout = prefs.getInt("kblayout", 0) == 1
         kb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        for ((rw, rowKeys) in layout()) {
-            val row = LinearLayout(this)
-            for (key in rowKeys) {
-                val v = makeKey(key)
-                views[key] = v
-                row.addView(v, LinearLayout.LayoutParams(0, MP, key.w).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
+        if (arrowLayout) {
+            buildArrowKeys()
+        } else {
+            for ((rw, rowKeys) in layout()) {
+                val row = LinearLayout(this)
+                for (key in rowKeys) {
+                    val v = makeKey(key)
+                    views[key] = v
+                    row.addView(v, LinearLayout.LayoutParams(0, MP, key.w).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
+                }
+                kb.addView(row, LinearLayout.LayoutParams(MP, 0, rw))
             }
-            kb.addView(row, LinearLayout.LayoutParams(MP, 0, rw))
+            relabel()
         }
-        relabel()
 
         // Sağ taraf: Sol / Orta / Sağ tık üstte, touchpad altta
         val padCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1553,6 +1771,14 @@ class MainActivity : Activity() {
             kb.visibility = if (hide) View.GONE else View.VISIBLE
             bt.text = if (hide) "Klavye" else "Tam pad"
         }
+        tb(if (arrowLayout) "Klavye" else "Oklar") {
+            prefs.edit().putInt("kblayout", if (arrowLayout) 0 else 1).apply()
+            showSender()
+        }
+        tb("Gamepad") {
+            prefs.edit().putInt("send", 1).apply()
+            showGamepad()
+        }
         tb("Hız −") { setSens(pad.sens - 0.25f) }
         tb("Hız +") { setSens(pad.sens + 0.25f) }
         tb("TR") {
@@ -1571,8 +1797,89 @@ class MainActivity : Activity() {
         bar.addView(st, LinearLayout.LayoutParams(0, WC, 1f))
 
         val main = LinearLayout(this)
-        main.addView(kb, LinearLayout.LayoutParams(0, MP, 2.7f))
-        main.addView(padCol, LinearLayout.LayoutParams(0, MP, 1f))
+        main.addView(kb, LinearLayout.LayoutParams(0, MP, if (arrowLayout) 2.4f else 2.7f))
+        main.addView(padCol, LinearLayout.LayoutParams(0, MP, if (arrowLayout) 0.6f else 1f))
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
+        root.addView(bar, LinearLayout.LayoutParams(MP, WC))
+        root.addView(main, LinearLayout.LayoutParams(MP, 0, 1f))
+        setContentView(root)
+    }
+
+    // ---------- Gamepad gönderici ekranı ----------
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showGamepad() {
+        leaveScreen()
+        screen = 1
+        prefs.edit().putInt("mode", 1).putInt("send", 1).apply()
+        gEdit = prefs.getBoolean("gedit", false)
+        wl = wifiLock(this)
+
+        val st = TextView(this).apply {
+            setTextColor(0xFFAAAAAA.toInt()); textSize = 12f; gravity = Gravity.CENTER; text = "IP gir"
+        }
+        statusView = st
+        val n = Net { s -> runOnUiThread { statusView?.text = s } }
+        net = n
+        val savedIp = prefs.getString("ip", "") ?: ""
+        if (savedIp.isNotEmpty()) n.setTarget(savedIp, prefs.getString("spin", "") ?: "")
+
+        pad = TouchPad(this, n).apply { sens = prefs.getFloat("sens", 2f); tapClick = true; accel = false }
+
+        fun rowOf(vararg vs: View): LinearLayout {
+            val r = LinearLayout(this)
+            for (v in vs) r.addView(v, LinearLayout.LayoutParams(0, MP, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            return r
+        }
+        fun centerTxt(t: String): TextView = TextView(this).apply {
+            text = t; gravity = Gravity.CENTER; setTextColor(0xFFAAAAAA.toInt()); textSize = 12f
+        }
+
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        left.addView(rowOf(gpButton("L2"), gpButton("L1")), LinearLayout.LayoutParams(MP, 0, 0.8f))
+        left.addView(rowOf(View(this), gpButton("UP"), View(this)), LinearLayout.LayoutParams(MP, 0, 1f))
+        left.addView(rowOf(gpButton("LEFT"), centerTxt("YÖN"), gpButton("RIGHT")), LinearLayout.LayoutParams(MP, 0, 1f))
+        left.addView(rowOf(View(this), gpButton("DOWN"), View(this)), LinearLayout.LayoutParams(MP, 0, 1f))
+
+        val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        mid.addView(rowOf(gpButton("SELECT"), gpButton("START")), LinearLayout.LayoutParams(MP, 0, 0.8f))
+        mid.addView(pad, LinearLayout.LayoutParams(MP, 0, 2.2f).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) })
+        mid.addView(centerTxt("Touchpad\nGamepad için Shizuku gerçek giriş açık olmalı"), LinearLayout.LayoutParams(MP, WC))
+
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        right.addView(rowOf(gpButton("R1"), gpButton("R2")), LinearLayout.LayoutParams(MP, 0, 0.8f))
+        right.addView(rowOf(View(this), gpButton("Y"), View(this)), LinearLayout.LayoutParams(MP, 0, 1f))
+        right.addView(rowOf(gpButton("X"), centerTxt(""), gpButton("B")), LinearLayout.LayoutParams(MP, 0, 1f))
+        right.addView(rowOf(View(this), gpButton("A"), View(this)), LinearLayout.LayoutParams(MP, 0, 1f))
+
+        val main = LinearLayout(this)
+        main.addView(left, LinearLayout.LayoutParams(0, MP, 1.1f))
+        main.addView(mid, LinearLayout.LayoutParams(0, MP, 1.5f))
+        main.addView(right, LinearLayout.LayoutParams(0, MP, 1.1f))
+
+        val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
+        fun tb(t: String, f: () -> Unit): Button {
+            val bt = Button(this)
+            bt.text = t; bt.textSize = 11f; bt.isAllCaps = false
+            bt.minHeight = 0; bt.minimumHeight = 0; bt.minWidth = 0; bt.minimumWidth = 0
+            bt.setOnClickListener { f() }
+            bar.addView(bt)
+            return bt
+        }
+        tb("IP / PIN") { askTarget() }
+        tb(if (gEdit) "Oynat" else "Düzenle") {
+            prefs.edit().putBoolean("gedit", !gEdit).apply()
+            showGamepad()
+        }
+        tb("Klavye") {
+            prefs.edit().putInt("send", 0).apply()
+            showSender()
+        }
+        tb("Mod") {
+            prefs.edit().putInt("mode", 0).apply()
+            showModeScreen()
+        }
+        bar.addView(st, LinearLayout.LayoutParams(0, WC, 1f))
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFF0F1318.toInt()) }
         root.addView(bar, LinearLayout.LayoutParams(MP, WC))
@@ -1600,6 +1907,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        stopArrow()
         ui.removeCallbacks(repeater)
         repeatKey = null
         super.onPause()
